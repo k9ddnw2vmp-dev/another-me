@@ -359,6 +359,15 @@ details.revs summary { cursor: pointer; font: 500 13px/1.4 var(--f-mono); color:
   </header>
 
   <main>
+    <!-- LOCAL STORAGE ERROR -->
+    <section class="view" id="v-error" aria-label="本地存储打不开" hidden>
+      <div class="hero">
+        <p class="label">本地存储</p>
+        <h1 style="font-size:clamp(2.6rem,9vw,6rem)">这台设备上的<br>记忆打不开。</h1>
+        <p id="error-msg"></p>
+      </div>
+    </section>
+
     <!-- SETUP: no cloud configured yet -->
     <section class="view" id="v-setup" aria-label="连接云端" hidden>
       <div class="hero">
@@ -471,13 +480,13 @@ details.revs summary { cursor: pointer; font: 500 13px/1.4 var(--f-mono); color:
       </div>
 
       <div class="block">
-        <div class="block-head"><h2 class="label">同步</h2></div>
+        <div class="block-head"><h2 class="label">存储</h2></div>
         <dl class="facts">
-          <dt>账号</dt><dd id="b-user">—</dd>
+          <dt>位置</dt><dd id="b-user">—</dd>
           <dt>状态</dt><dd id="b-sync">—</dd>
           <dt>这台设备</dt><dd id="b-local">—</dd>
         </dl>
-        <div class="row">
+        <div class="row" hidden>
           <button type="button" class="btn-o" id="b-now">立即同步</button>
           <button type="button" class="link danger" id="b-out">退出登录</button>
           <span class="confirm" id="b-out-confirm" hidden>
@@ -492,7 +501,7 @@ details.revs summary { cursor: pointer; font: 500 13px/1.4 var(--f-mono); color:
         <div class="block-head"><h2 class="label">导出</h2></div>
         <div class="prose">
           <p>把全部记忆下载成一个压缩包。解压后的结构和桌面上的「另一个我」文件夹一致：每段记忆一个 Markdown 文件，另有一份完整的 JSON、全部录音和照片原件。</p>
-          <p class="muted">云端不等于备份。建议每月导出一次，放进桌面的文件夹，再复制到移动硬盘。</p>
+          <p class="muted">记忆只存在这台设备的浏览器里。清除站点数据、卸载 App 或重置浏览器都可能让它消失，所以请定期导出备份，放进桌面的「另一个我」文件夹，再复制到移动硬盘。</p>
         </div>
         <pre class="tree" id="tree"></pre>
         <div class="row">
@@ -523,7 +532,7 @@ details.revs summary { cursor: pointer; font: 500 13px/1.4 var(--f-mono); color:
       <div class="block">
         <div class="block-head"><h2 class="label">谁能看到</h2></div>
         <div class="prose">
-          <p>记忆存在你自己的 Supabase 数据库里。数据库开启了行级权限：只有登录你的账号，才能读写你的记忆和素材。每台登录过的设备上还有一份副本，所以断网时也能写，联网后自动同步。</p>
+          <p>记忆只保存在这台设备的浏览器本地数据库里，不会上传到任何服务器。这台设备上的其他应用碰不到这份数据；但清除这个网站的站点数据、卸载 App 或重置浏览器会删除它。</p>
           <p class="muted">每段记忆还标着访问范围：仅自己、留给家人、交给另一个我。导出包会保留这些标记；交给 AI 之前，请先删掉标为「仅自己」的文件。</p>
         </div>
       </div>
@@ -593,9 +602,7 @@ details.revs summary { cursor: pointer; font: 500 13px/1.4 var(--f-mono); color:
 <canvas id="px" aria-hidden="true" hidden></canvas>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script src="config.js"></script>
+<script src="vendor/jszip.min.js"></script>
 <script src="core.js"></script>
 <script src="sync.js"></script>
 <script src="sky.js"></script>

@@ -67,10 +67,12 @@
   /* ---------- on-device database ---------- */
   function idbStore(name) {
     const opened = new Promise((resolve, reject) => {
-      const req = indexedDB.open(name, 1);
+      const req = indexedDB.open(name, 2);
       req.onupgradeneeded = () => {
-        req.result.createObjectStore('mems', { keyPath: 'id' });
-        req.result.createObjectStore('meta', { keyPath: 'key' });
+        const db = req.result;
+        if (!db.objectStoreNames.contains('mems')) db.createObjectStore('mems', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
+        if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs', { keyPath: 'id' });
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -92,6 +94,9 @@
       put: rec => tx('mems', 'readwrite', s => s.put(rec)),
       meta: async key => { const r = await tx('meta', 'readonly', s => s.get(key)); return r ? r.value : undefined; },
       setMeta: (key, value) => tx('meta', 'readwrite', s => s.put({ key, value })),
+      getBlob: id => tx('blobs', 'readonly', s => s.get(id)),
+      putBlob: rec => tx('blobs', 'readwrite', s => s.put(rec)),
+      delBlob: id => tx('blobs', 'readwrite', s => s.delete(id)),
       async destroy() { (await opened).close(); await new Promise(r => { const d = indexedDB.deleteDatabase(name); d.onsuccess = d.onerror = d.onblocked = r; }); },
     };
   }
@@ -157,12 +162,13 @@
 
   /* ---------- screens ---------- */
   const APP_VIEWS = ['today', 'sky', 'timeline', 'backup'];
-  const ALL_VIEWS = [...APP_VIEWS, 'login', 'setup'];
+  const ALL_VIEWS = [...APP_VIEWS, 'login', 'setup', 'error'];
 
   function showGate(name, message) {
     for (const v of ALL_VIEWS) $('v-' + v).hidden = v !== name;
     $('nav').hidden = true; $('fab').hidden = true;
     if (name === 'setup') $('c-msg').textContent = message || '';
+    if (name === 'error') $('error-msg').textContent = message || '';
     if (name === 'login') { $('l-msg').textContent = message || ''; setTimeout(() => $('l-email').focus(), 50); }
   }
 
@@ -203,7 +209,7 @@
 
   function renderSync() {
     let state = 'idle', text;
-    if (S.mode === 'local') text = `只保存在这台设备上（没有连接云端）· 共 ${S.mems.length} 段`;
+    if (S.mode === 'local') text = `只保存在这台设备上 · 共 ${S.mems.length} 段`;
     else if (S.syncing) { state = 'busy'; text = '正在同步…'; }
     else if (!navigator.onLine) text = S.pending ? `离线 · ${S.pending} 段等联网后同步` : '离线 · 可以照常写，联网后自动同步';
     else if (S.syncError) { state = 'error'; text = `同步没有完成：${S.syncError}。内容已保存在这台设备上。`; }
@@ -396,11 +402,11 @@
       `├── 06-日记/                   ${count('diary')}`,
       `└── 07-原始素材/               ${atts} 个录音、照片或视频`,
     ].join('\n');
-    $('b-user').textContent = S.mode === 'cloud' ? (S.user.email || S.user.id) : '没有连接云端';
-    $('b-local').textContent = `${S.mems.length} 段记忆` + (S.pending ? `，${S.pending} 段还没上传` : '');
-    $('b-now').hidden = S.mode !== 'cloud';
-    $('b-out').textContent = S.mode === 'cloud' ? '退出登录' : '连接云端';
-    $('b-out').classList.toggle('danger', S.mode === 'cloud');
+    $('b-user').textContent = S.mode === 'cloud' ? (S.user.email || S.user.id) : '这台设备（浏览器本地数据库）';
+    $('b-local').textContent = `${S.mems.length} 段记忆 · 全部保存在本机`;
+    $('b-now').hidden = true;
+    $('b-out').hidden = true;
+    $('b-out-confirm').hidden = true;
   }
 
   /* ---------- sync ---------- */
@@ -428,13 +434,29 @@
 
   /* ---------- attachments ---------- */
   async function uploadFile(file) {
-    if (S.mode !== 'cloud' || !S.client) throw new Error('连接云端后才能保存原始素材');
-    if (!navigator.onLine) throw new Error('现在离线，联网后再附上');
     if (file.size > MAX_FILE) throw new Error('超过 50 MB，可以先剪短或压缩');
     const id = uuid();
     const ext = ((file.name || '').match(/\.[A-Za-z0-9]{1,8}$/) || [''])[0].toLowerCase();
+    const type = file.type || (isHeic({ name: file.name }) ? 'image/heic' : '');
+    const name = file.name || id + ext;
+    if (S.mode === 'local') {
+      const att = { id, local: true, type, name, size: file.size };
+      await S.store.putBlob({ id, blob: file, name, type });
+      // The original stays untouched; keep a JPEG copy of HEIC so every browser can show it.
+      if (isHeic(att)) {
+        try {
+          const jpg = await jpegFrom(file);
+          const preview = id + '.preview';
+          await S.store.putBlob({ id: preview, blob: jpg, name: preview + '.jpg', type: 'image/jpeg' });
+          att.preview = preview;
+        } catch { /* the original can still be downloaded; conversion is retried when opened */ }
+      }
+      return att;
+    }
+    if (S.mode !== 'cloud' || !S.client) throw new Error('只能保存在这台设备上');
+    if (!navigator.onLine) throw new Error('现在离线，联网后再附上');
     const path = `${S.user.id}/${id}${ext}`;
-    const att = { id, path, type: file.type || (isHeic({ name: file.name }) ? 'image/heic' : ''), name: file.name || id + ext, size: file.size };
+    const att = { id, path, type, name, size: file.size };
     const { error } = await S.client.storage.from(BUCKET).upload(path, file, { contentType: att.type || 'application/octet-stream', upsert: false });
     if (error) throw error;
     // The original stays untouched; a HEIC photo also gets a JPEG copy that every browser can show.
@@ -444,7 +466,7 @@
 
   /* HEIC is the iPhone's photo format and only Safari can display it. heic-to follows libheif releases,
    * so it keeps up with photos from new iPhones (heic2any's 2019 decoder could not read them). */
-  const HEIC_LIB = 'https://cdn.jsdelivr.net/npm/heic-to@1.6.5/dist/iife/heic-to.js';
+  const HEIC_LIB = 'vendor/heic-to.js';
   const isHeic = a => /image\/hei[cf]/i.test(a.type || '') || /\.hei[cf]$/i.test(a.name || '');
   let heicLib = null;
   function loadHeic() {
@@ -485,7 +507,21 @@
     } catch { /* it will simply convert again next time */ }
   }
 
+  async function localMediaUrl(id) {
+    if (!id) return null;
+    const key = 'local:' + id;
+    const hit = S.signed.get(key);
+    if (hit && hit.until > Date.now()) return hit.url;
+    let rec = null;
+    try { rec = await S.store.getBlob(id); } catch { /* unreadable or old schema */ }
+    if (!rec || !rec.blob) return null;
+    const url = URL.createObjectURL(rec.blob);
+    S.signed.set(key, { url, until: Date.now() + 50 * 60 * 1000 });
+    return url;
+  }
+
   async function mediaUrl(a) {
+    if (S.mode === 'local') return localMediaUrl(a.path || a.id);
     if (!a.path || !S.client) return null;
     const hit = S.signed.get(a.path);
     if (hit && hit.until > Date.now()) return hit.url;
@@ -545,9 +581,17 @@
     const f = S.form;
     $('att').replaceChildren(...f.attachments.map((a, i) => h('span', null, a.name || a.id,
       h('button', { type: 'button', 'aria-label': `移除 ${a.name || ''}`, text: '×', onclick: () => { f.attachments.splice(i, 1); renderAtt(); saveDraft(); } }))));
-    const can = S.mode === 'cloud';
+    const can = S.mode === 'cloud' || S.mode === 'local';
     $('att-pick').hidden = !can;
-    $('att-note').textContent = can ? '原件不会被压缩。单个文件不超过 50 MB，需要联网。' : '连接云端后才能附上录音和照片。';
+    $('att-note').textContent = S.mode === 'cloud'
+      ? '原件不会被压缩。单个文件不超过 50 MB，需要联网。'
+      : '原件只保存在这台设备上，不会上传。单个文件不超过 50 MB。';
+  }
+
+  async function dropLocalAttachment(a) {
+    if (S.mode !== 'local' || !a || !a.local || !S.store) return;
+    try { await S.store.delBlob(a.id); } catch { /* already gone */ }
+    if (a.preview === a.id + '.preview') { try { await S.store.delBlob(a.preview); } catch { /* already gone */ } }
   }
 
   $('f-files').addEventListener('change', async e => {
@@ -631,6 +675,10 @@
     $('f-save').disabled = true; msg('正在保存…');
     try { await S.sync.save(id, doc); }
     catch (err) { $('f-save').disabled = false; return msg('没有保存：这台设备的存储出了问题（' + friendly(err) + '）。内容还在这里。'); }
+    // If an attachment was removed while editing, free its local bytes after the save succeeded.
+    for (const a of ((prev && prev.attachments) || [])) {
+      if (!(doc.attachments || []).some(b => b.id === a.id)) await dropLocalAttachment(a);
+    }
     const key = draftKey(); if (key) safe(() => localStorage.removeItem(key));
     const changed = prev && doc.revisions.length > (prev.revisions || []).length;
     await reload();
@@ -643,7 +691,7 @@
   /* ---------- reader ---------- */
   function mediaFor(a) {
     const t = a.type || '';
-    if (!a.path) {
+    if (S.mode !== 'local' && !a.path) {
       return h('p', { class: 'muted small', style: 'margin:0', text: `「${a.name || a.id}」${a.url ? '还在 Claude 版本里。导入当时导出的记忆包，就能把它搬过来。' : '缺失。'}` });
     }
     if (isHeic(a)) return heicFigure(a);
@@ -651,32 +699,60 @@
       : t.startsWith('audio/') ? h('audio', { controls: true, preload: 'none' })
       : t.startsWith('video/') ? h('video', { controls: true, preload: 'metadata' })
       : h('a', { target: '_blank', rel: 'noopener', text: a.name || a.id });
-    mediaUrl(a).then(url => { if (!url) return; if (el.tagName === 'A') el.href = url; else el.src = url; });
+    mediaUrl(a).then(url => {
+      if (!url) { el.replaceWith(h('p', { class: 'muted small', style: 'margin:0', text: `「${a.name || a.id}」的原始文件不在本机，只有记录。` })); return; }
+      if (el.tagName === 'A') { el.href = url; el.download = a.name || ''; } else el.src = url;
+    });
     return t.startsWith('audio/') ? h('div', null, h('p', { class: 'muted small', style: 'margin:0', text: a.name }), el) : el;
   }
 
   function heicFigure(a) {
     const img = h('img', { alt: a.name || '' }), note = h('p', { class: 'muted small', style: 'margin:0', role: 'status' });
     const orig = h('a', { class: 'link', target: '_blank', rel: 'noopener', download: a.name || '', text: `下载原件 ${a.name || ''}` });
-    mediaUrl(a).then(url => { if (url) orig.href = url; });
+    orig.hidden = true;
+    mediaUrl(a).then(url => { if (url) { orig.href = url; orig.hidden = false; } });
     const convert = async () => {
       img.hidden = true;
       note.textContent = '这是 iPhone 的 HEIC 照片，正在转换成这台设备能显示的格式…';
       try {
-        const { data, error } = await S.client.storage.from(BUCKET).download(a.path);
-        if (error) throw error;
-        const jpg = await jpegFrom(data);
+        let source;
+        if (S.mode === 'local') {
+          const rec = await S.store.getBlob(a.id);
+          if (!rec || !rec.blob) throw new Error('missing');
+          source = rec.blob;
+        } else {
+          const { data, error } = await S.client.storage.from(BUCKET).download(a.path);
+          if (error) throw error;
+          source = data;
+        }
+        const jpg = await jpegFrom(source);
         img.src = URL.createObjectURL(jpg); img.hidden = false; note.textContent = '';
-        keepPreview(a, jpg);
+        if (S.mode === 'local') {
+          const preview = a.id + '.preview';
+          await S.store.putBlob({ id: preview, blob: jpg, name: preview + '.jpg', type: 'image/jpeg' });
+          a.preview = preview;
+          const m = S.mems.find(x => (x.attachments || []).some(y => y.id === a.id));
+          if (m) {
+            const { id, ...doc } = m;
+            try { await S.sync.save(id, { ...doc, attachments: doc.attachments.map(y => (y.id === a.id ? { ...y, preview } : y)) }); } catch { /* display still works until reload */ }
+          }
+        } else keepPreview(a, jpg);
       } catch (err) {
-        note.textContent = `这张照片在这台设备上转换不了（${friendly(err)}）。用 iPhone 打开一次这段记忆，就会生成所有设备都能显示的版本。原件完好，也可以下载后查看。`;
+        note.textContent = S.mode === 'local'
+          ? `这张照片在这台设备上转换不了（${friendly(err)}）。如果原件在本机，可以下载后查看。`
+          : `这张照片在这台设备上转换不了（${friendly(err)}）。用 iPhone 打开一次这段记忆，就会生成所有设备都能显示的版本。原件完好，也可以下载后查看。`;
       }
     };
     (async () => {
-      const copy = a.preview && await mediaUrl({ path: a.preview });
-      if (copy) { img.src = copy; return; }
+      const copy = a.preview ? (S.mode === 'local' ? await localMediaUrl(a.preview) : await mediaUrl({ path: a.preview })) : null;
+      if (copy) { img.src = copy; img.hidden = false; return; }
       const url = await mediaUrl(a);
-      if (!url) return;
+      if (!url) {
+        img.hidden = true;
+        orig.hidden = true;
+        note.textContent = `「${a.name || a.id}」的原始文件不在本机，只有记录。`;
+        return;
+      }
       img.onerror = () => { img.onerror = null; convert(); };
       // Safari shows the original directly; it then makes the copy so other browsers needn't convert.
       img.onload = () => {
@@ -732,6 +808,7 @@
     catch (err) { return toast('没有删除：' + friendly(err)); }
     const paths = ((m && m.attachments) || []).flatMap(a => [a.path, a.preview]).filter(Boolean);
     if (paths.length && S.client && navigator.onLine) S.client.storage.from(BUCKET).remove(paths).catch(() => {});
+    for (const a of ((m && m.attachments) || [])) await dropLocalAttachment(a);
     closeReader(); await reload(); toast('已删除。'); scheduleSync();
   });
 
@@ -774,20 +851,28 @@
       for (const item of plan.attachments) {
         exMsg(`正在打包原始素材 ${++i} / ${plan.attachments.length}…`);
         try {
-          if (!item.att.path || !S.client) throw new Error('missing');
-          const { data, error } = await S.client.storage.from(BUCKET).download(item.att.path);
-          if (error) throw error;
-          await add(item.path, new Uint8Array(await data.arrayBuffer()));
+          let bytes;
+          if (S.mode === 'local') {
+            const rec = item.att.local ? await S.store.getBlob(item.att.id) : null;
+            if (!rec || !rec.blob) throw new Error('missing');
+            bytes = new Uint8Array(await rec.blob.arrayBuffer());
+          } else {
+            if (!item.att.path || !S.client) throw new Error('missing');
+            const { data, error } = await S.client.storage.from(BUCKET).download(item.att.path);
+            if (error) throw error;
+            bytes = new Uint8Array(await data.arrayBuffer());
+          }
+          await add(item.path, bytes);
         } catch { missing.push(item); }
       }
       if (missing.length) {
-        await add('07-原始素材/缺失的素材.md', enc.encode(['# 缺失的素材', '', '导出时以下文件无法读取，没有包含在这个压缩包里。请联网后重新导出，或从原设备上找回。', '', ...missing.map(a => `- ${a.path}（${a.att.name || a.att.id}）`), ''].join('\n')));
+        await add('07-原始素材/缺失的素材.md', enc.encode(['# 缺失的素材', '', '导出时以下文件不在本机，没有包含在这个压缩包里。请从原设备、原手机相册里找回后重新添加。', '', ...missing.map(a => `- ${a.path}（${a.att.name || a.att.id}）`), ''].join('\n')));
       }
       top.file('MANIFEST.sha256', AM.manifestText(sums));
       exMsg('正在压缩…');
       const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
       await offerFile(blob, `另一个我-${now.slice(0, 10)}.zip`);
-      exMsg(`已生成：${sums.length} 个文件` + (missing.length ? `，${missing.length} 个素材读取失败，清单见 07-原始素材/缺失的素材.md。` : '，全部带校验码。'));
+      exMsg(`已生成：${sums.length} 个文件` + (missing.length ? `，${missing.length} 个素材不在本机，清单见 07-原始素材/缺失的素材.md。` : '，全部带校验码。'));
     } catch (err) {
       exMsg(err && err.name === 'AbortError' ? '已取消。' : '导出没有完成：' + friendly(err));
     } finally { $('ex-go').disabled = false; }
@@ -812,6 +897,7 @@
       const prefix = entry.name.slice(0, entry.name.length - 'data/memories.json'.length);
       const { mems, sources } = AM.readArchiveData(JSON.parse(await entry.async('string')));
       const canUpload = S.mode === 'cloud' && navigator.onLine;
+      const canLocal = S.mode === 'local';
       let added = 0, merged = 0, moved = 0, missing = 0, n = 0;
       for (const { id, ...m } of mems) {
         imMsg(`正在导入 ${++n} / ${mems.length}…`);
@@ -819,15 +905,21 @@
           const srcs = sources.get(id) || [];
           const atts = [];
           for (const [i, a] of m.attachments.entries()) {
-            if (a.path) { atts.push(a); continue; }
             const zf = srcs[i] && zip.file(prefix + srcs[i]);
-            if (zf && canUpload) {
+            if (zf && (canLocal || canUpload)) {
               try {
                 const blob = await zf.async('blob');
                 atts.push(await uploadFile(new File([blob], a.name || srcs[i].split('/').pop(), { type: a.type || '' })));
                 moved++; continue;
               } catch { /* fall through and keep the reference */ }
             }
+            if (canLocal) {
+              let existing = null;
+              if (a.local && a.id) { try { existing = await S.store.getBlob(a.id); } catch { /* not here */ } }
+              if (existing && existing.blob) { atts.push(a); continue; }
+              atts.push(a); missing++; continue;
+            }
+            if (a.path) { atts.push(a); continue; }
             atts.push(a); missing++;
           }
           m.attachments = atts;
@@ -838,7 +930,7 @@
       }
       await reload(); scheduleSync(100);
       imMsg(`导入完成：新增 ${added} 段，合并 ${merged} 段` + (moved ? `，搬入 ${moved} 个素材` : '') +
-        (missing ? `，${missing} 个素材没有搬入（${canUpload ? '压缩包里找不到' : '需要联网并连接云端'}）` : '') + '。');
+        (missing ? `，${missing} 个素材只有记录、文件不在压缩包里` : '') + '。');
     } catch (err) {
       const broken = /zip|end of data|signature|JSON/i.test(String(err && err.message));
       imMsg('没有导入：' + (broken ? '这个文件不是完整的记忆包，可能下载到一半或者被改动过' : friendly(err)) + '。');
@@ -887,10 +979,23 @@
   $('c-local').addEventListener('click', () => { safe(() => localStorage.setItem('am.mode', 'local')); startLocal(); });
 
   /* ---------- boot ---------- */
+  const LOCAL_DB = 'another-me-local';
   async function startLocal() {
-    S.mode = 'local';
-    S.store = await openStore('another-me-local');
+    S.mode = 'local'; S.client = null; S.user = null;
+    S.store = await openStore(LOCAL_DB);
+    let recs = await S.store.all();
+    // First run after switching to local-only: adopt memories that an earlier offline/cloud copy
+    // left on this device. The old stores are read, copied, and left untouched.
+    if (!recs.some(r => !r.deleted && r.doc && r.doc.kind)) {
+      for (const legacy of await localAccountStores()) {
+        const old = await openStore(legacy.name);
+        for (const r of await old.all()) if (!(await S.store.get(r.id))) await S.store.put({ ...r, base: null, dirty: false });
+        try { (await old.opened).close(); } catch { /* ignore */ }
+      }
+      recs = await S.store.all();
+    }
     S.sync = AMSync.createSync({ store: S.store, remote: null });
+    safe(() => localStorage.setItem('am.mode', 'local'));
     showApp(); await reload();
   }
 
@@ -956,34 +1061,9 @@
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
     safe(() => navigator.storage && navigator.storage.persist && navigator.storage.persist());
     try {
-      const cfg = readConfig();
-      if (!cfg) return safe(() => localStorage.getItem('am.mode')) === 'local' ? startLocal() : showGate('setup');
-      if (!window.supabase) {
-        // Offline before the cloud library was ever cached: keep writing on this device under the last account.
-        const id = safe(() => localStorage.getItem('am.lastUser'));
-        if (id) return startCloud({ id, email: safe(() => localStorage.getItem('am.lastEmail')) || '' });
-        return showGate('setup', '云端组件没有加载成功。请联网后刷新。');
-      }
-      S.client = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
-        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: 'am.auth' },
-      });
-      S.client.auth.onAuthStateChange(event => { if (event === 'SIGNED_OUT' && S.mode === 'cloud') location.replace(location.pathname); });
-      // A dead or unreachable cloud must never stall the start-up on the login screen.
-      // The stored session can still be read locally; give the network a few seconds at most.
-      let session = null, timedOut = false;
-      try {
-        const result = await Promise.race([
-          S.client.auth.getSession().then(r => ({ session: r && r.data && r.data.session }), () => ({ session: null })),
-          new Promise(resolve => setTimeout(() => resolve({ timedOut: true }), 2500)),
-        ]);
-        session = result.session || null;
-        timedOut = !!result.timedOut;
-      } catch { /* offline or cloud gone: fall through to the local copy */ }
-      if (session) return startCloud(session.user);
-      await offerOffline();
-      showGate('login', timedOut ? '连接云端超时了。这台设备上还有记忆的话，可以在下面离线打开。' : '');
+      await startLocal();
     } catch (err) {
-      showGate('setup', '无法打开这台设备上的存储：' + friendly(err) + '。如果是无痕模式，请换成普通模式。');
+      showGate('error', '无法打开这台设备上的存储：' + friendly(err) + '。如果是无痕模式，请换成普通模式。');
     }
   }
   boot();
