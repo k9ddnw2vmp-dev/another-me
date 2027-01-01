@@ -894,6 +894,50 @@
     showApp(); await reload();
   }
 
+  // The cloud account may be unreachable, paused or gone. Its memories are still on this device
+  // under `another-me-<account id>`; list those stores so the login screen can open them offline.
+  async function localAccountStores() {
+    if (!indexedDB.databases) return [];
+    const out = [];
+    for (const info of await indexedDB.databases()) {
+      const name = info.name || '';
+      if (!name.startsWith('another-me-') || name === 'another-me-local') continue;
+      const store = idbStore(name);
+      try {
+        const recs = await store.all();
+        const live = recs.filter(r => !r.deleted && r.doc && r.doc.kind).length;
+        if (live) out.push({ name, live, dirty: recs.filter(r => r.dirty).length });
+      } catch { /* not one of ours, or not readable */ }
+      finally { try { (await store.opened).close(); } catch { /* ignore */ } }
+    }
+    return out.sort((a, b) => b.live - a.live);
+  }
+
+  // Open an account's existing local database without signing in. Nothing is moved or uploaded;
+  // the UI stays in local mode, so edits remain on this device until the cloud is connected again.
+  async function startOfflineStore(name) {
+    S.mode = 'local'; S.client = null; S.user = null;
+    S.store = await openStore(name);
+    S.sync = AMSync.createSync({ store: S.store, remote: null });
+    showApp(); await reload();
+  }
+
+  async function offerOffline() {
+    try {
+      const stores = await localAccountStores();
+      if (!stores.length) return;
+      const total = stores.reduce((n, s) => n + s.live, 0);
+      const btn = $('l-local');
+      btn.hidden = false;
+      btn.textContent = `离线打开这台设备上保存的 ${total} 段记忆`;
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try { await startOfflineStore(stores[0].name); }
+        catch (err) { $('l-msg').textContent = '打不开本机记忆：' + friendly(err) + '。'; btn.disabled = false; }
+      };
+    } catch { /* the login screen still works without the shortcut */ }
+  }
+
   async function startCloud(user) {
     S.mode = 'cloud'; S.user = user;
     safe(() => { localStorage.setItem('am.lastUser', user.id); localStorage.setItem('am.lastEmail', user.email || ''); });
@@ -926,6 +970,7 @@
       S.client.auth.onAuthStateChange(event => { if (event === 'SIGNED_OUT' && S.mode === 'cloud') location.replace(location.pathname); });
       const { data } = await S.client.auth.getSession();
       if (data && data.session) return startCloud(data.session.user);
+      await offerOffline();
       showGate('login');
     } catch (err) {
       showGate('setup', '无法打开这台设备上的存储：' + friendly(err) + '。如果是无痕模式，请换成普通模式。');
