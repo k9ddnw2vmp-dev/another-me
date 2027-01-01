@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>另一个我 · 本机状态诊断</title></head>
+<body>
+<h1>另一个我 · 本机状态诊断</h1>
+<pre id="out">正在检查…</pre>
+<script>
+(async () => {
+  const out = document.getElementById('out');
+  const d = { at: new Date().toISOString(), href: location.href, online: navigator.onLine };
+  d.localStorage = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i), v = localStorage.getItem(k);
+    d.localStorage[k] = k === 'am.auth' ? { redacted: true, length: v && v.length } : v;
+  }
+  d.sessionStorage = {};
+  for (let i = 0; i < sessionStorage.length; i++) {
+    const k = sessionStorage.key(i); d.sessionStorage[k] = sessionStorage.getItem(k);
+  }
+  d.caches = {};
+  for (const name of await caches.keys()) {
+    const c = await caches.open(name), entries = {};
+    for (const req of await c.keys()) {
+      const res = await c.match(req);
+      entries[req.url] = res ? { status: res.status, type: res.type, size: res.headers.get('content-length') } : null;
+    }
+    d.caches[name] = entries;
+  }
+  d.registrations = (await navigator.serviceWorker.getRegistrations()).map(r => ({
+    scope: r.scope, active: r.active && r.active.state, waiting: r.waiting && r.waiting.state,
+    installing: r.installing && r.installing.state,
+  }));
+  const probe = async url => {
+    const t = performance.now();
+    try {
+      const r = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(6000) });
+      return { status: r.status, ok: r.ok, ms: Math.round(performance.now() - t) };
+    } catch (e) { return { error: String(e && e.message || e), ms: Math.round(performance.now() - t) }; }
+  };
+  d.probes = {
+    appjs: await probe('app.js?diag=' + Date.now()),
+    supabase: await probe('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js'),
+    jszip: await probe('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js'),
+  };
+  d.title = document.title;
+  out.textContent = JSON.stringify({ online: d.online, caches: Object.keys(d.caches), registrations: d.registrations, probes: d.probes, localStorageKeys: Object.keys(d.localStorage) }, null, 2);
+  const blob = new Blob([JSON.stringify(d)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'am-diag-' + Date.now() + '.json';
+  document.body.append(a); a.click(); a.remove();
+})().catch(e => { document.getElementById('out').textContent = '出错：' + (e && (e.stack || e)); });
+</script>
+</body>
+</html>
