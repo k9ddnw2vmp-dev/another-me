@@ -968,10 +968,20 @@
         auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: 'am.auth' },
       });
       S.client.auth.onAuthStateChange(event => { if (event === 'SIGNED_OUT' && S.mode === 'cloud') location.replace(location.pathname); });
-      const { data } = await S.client.auth.getSession();
-      if (data && data.session) return startCloud(data.session.user);
+      // A dead or unreachable cloud must never stall the start-up on the login screen.
+      // The stored session can still be read locally; give the network a few seconds at most.
+      let session = null, timedOut = false;
+      try {
+        const result = await Promise.race([
+          S.client.auth.getSession().then(r => ({ session: r && r.data && r.data.session }), () => ({ session: null })),
+          new Promise(resolve => setTimeout(() => resolve({ timedOut: true }), 2500)),
+        ]);
+        session = result.session || null;
+        timedOut = !!result.timedOut;
+      } catch { /* offline or cloud gone: fall through to the local copy */ }
+      if (session) return startCloud(session.user);
       await offerOffline();
-      showGate('login');
+      showGate('login', timedOut ? '连接云端超时了。这台设备上还有记忆的话，可以在下面离线打开。' : '');
     } catch (err) {
       showGate('setup', '无法打开这台设备上的存储：' + friendly(err) + '。如果是无痕模式，请换成普通模式。');
     }
